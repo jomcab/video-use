@@ -138,25 +138,29 @@ The official `manim-voiceover` plugin integrates TTS directly into scene code, a
 ### Installation
 
 ```bash
-pip install "manim-voiceover[elevenlabs]"
-# Or for free/local TTS:
-pip install "manim-voiceover[gtts]"    # Google TTS (free, lower quality)
-pip install "manim-voiceover[azure]"   # Azure Cognitive Services
+pip install "manim-voiceover"      # no extras — TTS is local, see below
 ```
+
+> **This install narrates with local Voicebox, not ElevenLabs.**
+> `helpers/voicebox_speech.py` provides a `VoiceboxService` that speaks through the
+> Voicebox app on `127.0.0.1:17493`. No API key, no upload, nothing per-character.
+> **Do not install the `[elevenlabs]` extra**, and don't fall back to `gtts`/`azure` —
+> those are cloud services this install deliberately avoids.
 
 ### Usage
 
 ```python
+import sys
 from manim import *
 from manim_voiceover import VoiceoverScene
-from manim_voiceover.services.elevenlabs import ElevenLabsService
+
+# helpers/ lives two levels up from a manim slot; adjust to taste
+sys.path.insert(0, "/Users/<you>/Projects/video-use/helpers")
+from voicebox_speech import VoiceboxService
 
 class NarratedScene(VoiceoverScene):
     def construct(self):
-        self.set_speech_service(ElevenLabsService(
-            voice_name="Alice",
-            model_id="eleven_multilingual_v2"
-        ))
+        self.set_speech_service(VoiceboxService(profile="Michael kokoro"))
 
         # Voiceover auto-controls scene duration
         with self.voiceover(text="Here is a circle being drawn.") as tracker:
@@ -166,13 +170,27 @@ class NarratedScene(VoiceoverScene):
             self.play(Transform(circle, Square()), run_time=tracker.duration)
 ```
 
+**Voicebox must be running** — it's a desktop app, not a daemon. `VoiceboxService`
+raises a clear error rather than hanging if it isn't.
+
+**Picking a profile.** `GET http://127.0.0.1:17493/profiles` lists them, or run
+`python3 helpers/voicebox_speech.py "test" -o /tmp/t.wav --profile "<name>"` to audition
+one. Presets (`Michael kokoro`, `Puck kokoro`, `Ryan Qen`) are the safe default.
+**Profiles that clone a real person are blocked in code** for rendered output — they are
+local-playback only, and a render is publishable by definition.
+
+**Timing, measured on this machine:** first generation of a session ~55s (the engine
+model loads on demand), then ~4s per line while warm. Voicebox runs a *serial* queue, so
+narration lines generate one at a time — a 20-line scene is minutes, not seconds. It
+caches, so re-renders are free.
+
 ### Key Features
 
 - `tracker.duration` — total voiceover duration in seconds
 - `tracker.time_until_bookmark("mark1")` — sync specific animations to specific words
 - Auto-generates subtitle `.srt` files
 - Caches audio locally — re-renders don't re-generate TTS
-- Works with: ElevenLabs, Azure, Google TTS, pyttsx3 (offline), and custom services
+- Works with any `SpeechService`; **this install ships a local one** (`VoiceboxService`)
 
 ### Bookmarks for Precise Sync
 

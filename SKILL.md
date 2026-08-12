@@ -24,9 +24,9 @@ These are the things where deviation produces silent failures or broken output. 
 3. **30ms audio fades at every segment boundary** (`afade=t=in:st=0:d=0.03,afade=t=out:st={dur-0.03}:d=0.03`). Otherwise audible pops at every cut.
 4. **Overlays use `setpts=PTS-STARTPTS+T/TB`** to shift the overlay's frame 0 to its window start. Otherwise you see the middle of the animation during the overlay window.
 5. **Master SRT uses output-timeline offsets**: `output_time = word.start - segment_start + segment_offset`. Otherwise captions misalign after segment concat.
-6. **Never cut inside a word.** Snap every cut edge to a word boundary from the Scribe transcript.
-7. **Pad every cut edge.** Working window: 30–200ms. Scribe timestamps drift 50–100ms — padding absorbs the drift. Tighter for fast-paced, looser for cinematic.
-8. **Word-level verbatim ASR only.** Never SRT/phrase mode (loses sub-second gap data). Never normalized fillers (loses editorial signal).
+6. **Never cut inside a word.** Snap every cut edge to a word boundary from the transcript.
+7. **Pad every cut edge.** Working window: 30–200ms. **This install transcribes with local Whisper, whose word timestamps drift more than Scribe's — assume 100–200ms rather than 50–100ms.** Start at the wide end and only tighten after checking a `timeline_view` at the actual cut. Tighter for fast-paced, looser for cinematic.
+8. **Word-level ASR only.** Never SRT/phrase mode (loses sub-second gap data). Fillers are *editorial signal*, and this install biases Whisper toward transcribing them with a disfluent `initial_prompt` — but it cannot guarantee them. **Do not read "no filler in the transcript" as "no filler in the audio."** Check the waveform before calling a take clean.
 9. **Cache transcripts per source.** Never re-transcribe unless the source file itself changed.
 10. **Parallel sub-agents for multiple animations.** Never sequential. Spawn N at once via the `Agent` tool; total wall time ≈ slowest one.
 11. **Strategy confirmation before execution.** Never touch the cut until the user has approved the plain-English plan.
@@ -45,7 +45,7 @@ The skill lives in `video-use/`. User footage lives wherever they put it. All se
     ├── project.md               ← memory; appended every session
     ├── takes_packed.md          ← phrase-level transcripts, the LLM's primary reading view
     ├── edl.json                 ← cut decisions
-    ├── transcripts/<name>.json  ← cached raw Scribe JSON
+    ├── transcripts/<name>.json  ← cached Scribe-shaped JSON (from local Whisper)
     ├── animations/slot_<id>/    ← per-animation source + render + reasoning
     ├── clips_graded/            ← per-segment extracts with grade + fades
     ├── master.srt               ← output-timeline subtitles
@@ -57,9 +57,10 @@ The skill lives in `video-use/`. User footage lives wherever they put it. All se
 
 ## Setup
 
-First-time install lives in `install.md` (clone, deps, ffmpeg, skill registration, API key). Don't re-run it every session; on cold start just verify:
+First-time install lives in `install.md` (clone, deps, ffmpeg, skill registration). Don't re-run it every session; on cold start just verify:
 
-- `ELEVENLABS_API_KEY` resolves — either in the environment or in `.env` at the video-use repo root. If missing, ask the user to paste one and write it to `.env` (never to the user's `<videos_dir>`).
+- **No API key is needed.** This install runs transcription **locally** — `helpers/transcribe.py` was rewritten to call openai-whisper and emit Scribe-shaped JSON. **Never ask the user for an ElevenLabs key**, and never re-introduce a hosted-ASR call. If a transcript fails, the fix is a Whisper/ffmpeg fix, not a key.
+- `python3 -c "import whisper"` succeeds (openai-whisper installed).
 - `ffmpeg` + `ffprobe` on PATH.
 - Python deps installed (`uv sync` or `pip install -e .` inside the repo).
 - Node.js + npm available if the session needs HyperFrames or Remotion slots. HyperFrames currently requires Node.js 22+.
@@ -71,12 +72,30 @@ Helpers (`helpers/transcribe.py`, `helpers/render.py`, etc.) live alongside this
 
 ## Helpers
 
-- **`transcribe.py <video>`** — single-file Scribe call. `--num-speakers N` optional. Cached.
-- **`transcribe_batch.py <videos_dir>`** — 4-worker parallel transcription. Use for multi-take.
+- **`transcribe.py <video>`** — single-file **local Whisper** call, output in Scribe's JSON shape. `--model` (default `small`; `turbo` is more accurate and slower), `--language en` to skip detection, `--device`. Cached. `--num-speakers` is accepted but inert — no diarization in this backend.
+- **`transcribe_batch.py <videos_dir>`** — sequential local transcription over a directory. Use for multi-take. **Workers default to 1 on purpose**: local transcription is compute-bound and shares one model, so more workers only queue.
 - **`pack_transcripts.py --edit-dir <dir>`** — `transcripts/*.json` → `takes_packed.md` (phrase-level, break on silence ≥ 0.5s).
 - **`timeline_view.py <video> <start> <end>`** — filmstrip + waveform PNG. On-demand visual drill-down. **Not a scan tool** — use it at decision points, not constantly.
 - **`render.py <edl.json> -o <out>`** — per-segment extract → concat → overlays (PTS-shifted) → subtitles LAST. `--preview` for 720p fast. `--build-subtitles` to generate master.srt inline.
 - **`grade.py <in> -o <out>`** — ffmpeg filter chain grade. Presets + `--filter '<raw>'` for custom.
+
+## Transcription backend (local Whisper — read before trusting a transcript)
+
+Upstream shipped this repo on ElevenLabs Scribe. **This install replaced that with local openai-whisper**, keeping Scribe's exact JSON shape so `pack_transcripts.py`, `timeline_view.py`, and `render.py` are untouched. Transcripts carry `"_backend": "whisper-local"` — check that field before assuming a cached transcript came from Scribe.
+
+**What is unchanged:** word-level timestamps, `spacing` entries synthesized from inter-word gaps (so phrase grouping on silence works identically), per-source caching, the `{start, end, text, type, speaker_id}` contract.
+
+**Three capabilities were lost. Plan around them rather than pretending they're there:**
+
+| Lost | Effect on editing | Work around it by |
+|---|---|---|
+| **Speaker diarization** | Every token is `speaker_0`. The phrase grouper's "break on speaker change" rule never fires, so **two-person interviews pack as one run-on speaker.** | Splitting by content when you can hear the turn-taking, or filming each speaker to a separate source file — then filename *is* the speaker. |
+| **Audio-event tags** | No `(laughter)`, `(applause)`, `(sigh)` entries. Reaction beats are invisible in `takes_packed.md`. | `timeline_view` on any suspicious gap — a laugh is obvious in the waveform and invisible in the text. |
+| **Guaranteed verbatim fillers** | Whisper trims some "um"/"uh". Biased back with a disfluent `initial_prompt`, which works in testing but isn't a guarantee. | Never claiming a take was clean from the transcript alone. The gaps are still accurate even when the filler word isn't written. |
+
+**Speed:** roughly realtime on `small`/CPU (a 10s clip took 11s including model load; the model then stays warm for the rest of the batch). A 20-minute source is a coffee break, not a second. Budget for it in multi-take sessions and transcribe once — Hard Rule 9 matters more here than it did on a hosted API.
+
+**Tuning:** `VIDEO_USE_WHISPER_MODEL` (default `small`), `VIDEO_USE_WHISPER_DEVICE` (default `cpu`; `mps` is unreliable for Whisper), `VIDEO_USE_WHISPER_VERBATIM=0` to drop the filler-preserving prompt.
 
 For animations, create `<edit>/animations/slot_<id>/` with `Bash` and spawn a sub-agent via the `Agent` tool.
 
@@ -309,8 +328,8 @@ Things that consistently fail regardless of style:
 
 - **Hierarchical pre-computed codec formats** with USABILITY / tone tags / shot layers. Over-engineering. Derive from the transcript at decision time.
 - **Hand-tuned moment-scoring functions.** The LLM picks better than any heuristic you'll write.
-- **Whisper SRT / phrase-level output.** Loses sub-second gap data. Always word-level verbatim.
-- **Running Whisper locally on CPU.** Slow and it normalizes fillers. Use hosted Scribe.
+- **Whisper SRT / phrase-level output.** Loses sub-second gap data. Always word-level.
+- ~~**Running Whisper locally on CPU.** Slow and it normalizes fillers. Use hosted Scribe.~~ **Overridden deliberately in this install — this is now the backend.** Upstream's objection is real and unrefuted: local Whisper *is* slower (~1.1× realtime on `small`/CPU here) and it *does* trim fillers unless prompted. It was accepted anyway, for a local-only, key-free, zero-cost pipeline. **Do not "fix" this by reaching for a hosted API.** Mitigate within the local backend instead: `--model turbo` for accuracy, wider cut padding for timestamp drift, and the waveform for anything the transcript won't tell you. See *Transcription backend* below for exactly what was given up.
 - **Burning subtitles into base before compositing overlays.** Overlays hide them. (Hard Rule 1.)
 - **Single-pass filtergraph when you have overlays.** Double re-encodes. Use per-segment extract → concat.
 - **Linear animation easing.** Looks robotic. Always cubic.

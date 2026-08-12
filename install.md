@@ -11,11 +11,13 @@ Use this file only for first-time install or reconnect. For daily editing, read 
 
 You're setting up a conversation-driven video editor for the user. After install, the user drops raw footage into any folder, runs their agent (`claude`, `codex`, etc.) there, and says "edit these into a launch video." You do the rest by reading `SKILL.md`.
 
+> **This install is modified: transcription is LOCAL.** `helpers/transcribe.py` calls openai-whisper instead of ElevenLabs Scribe and emits the same JSON shape. **There is no API key step. Do not ask the user for an ElevenLabs key.**
+
 Three things must exist on this machine:
 
 1. The `video-use` repo cloned somewhere stable.
 2. `ffmpeg` on `$PATH` (plus optional `yt-dlp` for online sources).
-3. An ElevenLabs API key in `.env` at the repo root (for Scribe transcription).
+3. `openai-whisper` + `torch` importable from the same Python that runs the helpers.
 
 And one thing must be true about the current agent:
 
@@ -23,7 +25,7 @@ And one thing must be true about the current agent:
 
 ## Install prompt contract
 
-- Do everything yourself. Only ask the user for things you cannot generate — the ElevenLabs API key, and confirmation before `brew install`.
+- Do everything yourself. The only thing worth asking about is confirmation before `brew install`. **No key, no account, no signup.**
 - Prefer a stable clone path like `~/Developer/video-use` (not `/tmp`, not `~/Downloads`).
 - The skill references helpers by bare name (`transcribe.py`, `render.py`). That works because SKILL.md and `helpers/` ship together — keep them as siblings when you register the skill.
 - After install, verify by running one real command against one real file. Don't declare success on file-existence checks alone.
@@ -89,52 +91,47 @@ Figure out which agent you are running under, and register once. A symlink of th
 
 If you can't tell which agent you're in, ask the user once: "which agent am I running under — Claude Code, Codex, or something else?" Then pick the right target.
 
-### 5. ElevenLabs API key
+### 5. Local transcription (no API key)
 
-Scribe (ElevenLabs) does all transcription. Without a key, nothing transcribes.
+Transcription runs on-device via openai-whisper. Nothing uploads, nothing costs money, and there is no key to manage.
 
-1. Check existing state in this order and stop at the first hit:
+```bash
+python3 -c "import whisper, torch; print('whisper ok', torch.__version__)" \
+  || python3 -m pip install openai-whisper
+```
 
-    ```bash
-    # a) env var already exported
-    [ -n "$ELEVENLABS_API_KEY" ] && echo "env"
-    # b) .env at repo root already has it
-    grep -q '^ELEVENLABS_API_KEY=..' ~/Developer/video-use/.env 2>/dev/null && echo "dotenv"
-    ```
+The first transcription downloads the chosen model into `~/.cache/whisper` (`small` ≈ 460 MB). Pre-warm it if you'd rather not have that happen mid-session:
 
-2. If neither is set, ask the user exactly once:
+```bash
+python3 -c "import whisper; whisper.load_model('small')"
+```
 
-    > I need an ElevenLabs API key for transcription (word-level timestamps, speaker diarization, filler tagging). Grab one at https://elevenlabs.io/app/settings/api-keys and paste it here — I'll write it to `~/Developer/video-use/.env`. Or if you already have it exported as `ELEVENLABS_API_KEY`, say "use env" and I'll skip.
+Config lives in the environment, not a `.env`:
 
-    When the user pastes a key, write it to `~/Developer/video-use/.env`:
-
-    ```bash
-    printf 'ELEVENLABS_API_KEY=%s\n' "$KEY" > ~/Developer/video-use/.env
-    chmod 600 ~/Developer/video-use/.env
-    ```
-
-    Never echo the key back in tool output. Never commit `.env`.
-
-3. Sanity check with a cheap, quota-free call:
-
-    ```bash
-    curl -s -o /dev/null -w '%{http_code}\n' \
-      -H "xi-api-key: $(sed -n 's/^ELEVENLABS_API_KEY=//p' ~/Developer/video-use/.env)" \
-      https://api.elevenlabs.io/v1/user
-    ```
-
-    `200` means the key works. `401` means the user pasted a wrong/expired key — ask once more and stop. Anything else (network, 5xx), move on and verify during first real transcription.
+| Var | Default | Notes |
+|---|---|---|
+| `VIDEO_USE_WHISPER_MODEL` | `small` | `turbo` is notably more accurate and slower |
+| `VIDEO_USE_WHISPER_DEVICE` | `cpu` | `mps` is unreliable for Whisper on Apple Silicon |
+| `VIDEO_USE_WHISPER_VERBATIM` | `1` | `0` drops the filler-preserving `initial_prompt` |
 
 ### 6. Verify end-to-end
 
 Run one real thing. Prefer the lightest verification that still proves the pipeline is wired up:
 
 ```bash
-python ~/Developer/video-use/helpers/timeline_view.py --help >/dev/null && echo "helpers OK"
+python3 ~/Developer/video-use/helpers/timeline_view.py --help >/dev/null && echo "helpers OK"
 ffprobe -version | head -1
 ```
 
-Full transcription test is optional at install time — it burns Scribe credits. Better to wait until the user hands you their first clip.
+**Run a real transcription too.** The old advice was to skip it because Scribe cost money per call; local transcription is free, so there is no reason not to prove the pipeline end to end. Generate a throwaway clip and check that `takes_packed.md` comes out with sane phrase boundaries:
+
+```bash
+say -o /tmp/vu.aiff "Okay so here is a test take. Um, this is the second sentence."
+ffmpeg -y -f lavfi -i color=c=navy:s=640x360:r=25 -i /tmp/vu.aiff -shortest \
+  -c:v libx264 -pix_fmt yuv420p -c:a aac /tmp/vu-test/take1.mp4 -loglevel error
+python3 ~/Developer/video-use/helpers/transcribe.py /tmp/vu-test/take1.mp4 --language en
+python3 ~/Developer/video-use/helpers/pack_transcripts.py --edit-dir /tmp/vu-test/edit
+```
 
 ### 7. Hand off
 
@@ -153,10 +150,10 @@ Tell the user, in one short message:
 ## Cold-start reminders
 
 - Symlink the **whole directory**, not just `SKILL.md`. The helpers need to sit next to it.
-- If `.env` exists but the key is empty, treat it the same as missing — don't assume existence means validity.
+- **There is no `.env` and no key.** If you find yourself about to ask for an ElevenLabs key, you are reading upstream docs, not this install.
 - `ffmpeg` from static builds works fine. Any modern (≥ 4.x) build is enough.
 - `yt-dlp` is optional. Don't block install on it; install lazily the first time a user asks to pull from a URL.
 - Node.js/npm are only needed for HyperFrames or Remotion slots. HyperFrames currently requires Node.js 22+.
 - HyperFrames, Remotion, and Manim are optional animation engines. Don't install or prefer one globally during setup; pick the engine per animation slot in `SKILL.md`. HyperFrames can run through `npx --yes hyperframes ...` in the slot directory. Remotion can be scaffolded with `npx create-video@latest` or installed inside the slot before rendering.
-- Never run transcription as part of install verification unless the user explicitly asks — Scribe costs real money.
+- Do run transcription as part of install verification — it's local and free. The old "costs real money" caution applied to Scribe and no longer holds.
 - If the user is on Linux without a package manager Claude recognizes, print the manual `ffmpeg` install URL and wait rather than guessing.

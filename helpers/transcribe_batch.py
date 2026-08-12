@@ -1,14 +1,19 @@
-"""Batch-transcribe every video in a directory with 4 parallel workers.
+"""Batch-transcribe every video in a directory.
 
-Walks <videos_dir> for common video extensions, runs ElevenLabs Scribe on
-each, writes transcripts to <videos_dir>/edit/transcripts/<name>.json.
+Walks <videos_dir> for common video extensions, runs LOCAL Whisper on each,
+writes Scribe-shaped transcripts to <videos_dir>/edit/transcripts/<name>.json.
 
 Cached per-file: any source that already has a transcript is skipped.
 
+NOTE ON WORKERS: the original backend uploaded to a hosted API, so 4 workers
+overlapped network waits and were a real speedup. The local backend is
+compute-bound and shares one Whisper model behind a lock, so extra workers
+only queue — they do not go faster. Default is therefore 1. Raising it is
+harmless but pointless.
+
 Usage:
     python helpers/transcribe_batch.py <videos_dir>
-    python helpers/transcribe_batch.py <videos_dir> --workers 4
-    python helpers/transcribe_batch.py <videos_dir> --num-speakers 2
+    python helpers/transcribe_batch.py <videos_dir> --model turbo
     python helpers/transcribe_batch.py <videos_dir> --edit-dir /custom/edit
 """
 
@@ -20,7 +25,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-from transcribe import load_api_key, transcribe_one
+from transcribe import DEFAULT_MODEL, transcribe_one
 
 
 VIDEO_EXTS = {".mp4", ".MP4", ".mov", ".MOV", ".mkv", ".MKV", ".avi", ".AVI", ".m4v"}
@@ -43,7 +48,24 @@ def main() -> None:
         default=None,
         help="Edit output directory (default: <videos_dir>/edit)",
     )
-    ap.add_argument("--workers", type=int, default=4, help="Parallel workers (default: 4)")
+    ap.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="Parallel workers (default: 1). Local transcription is compute-bound; see module docstring.",
+    )
+    ap.add_argument(
+        "--model",
+        type=str,
+        default=None,
+        help=f"Whisper model (default: {DEFAULT_MODEL}). tiny|base|small|medium|turbo|large-v3",
+    )
+    ap.add_argument(
+        "--device",
+        type=str,
+        default=None,
+        help="torch device (default: cpu). 'mps' is unreliable for Whisper.",
+    )
     ap.add_argument(
         "--language",
         type=str,
@@ -77,9 +99,8 @@ def main() -> None:
         print("nothing to do")
         return
 
-    api_key = load_api_key()
-
-    print(f"transcribing {len(pending)} files with {args.workers} parallel workers")
+    print(f"transcribing {len(pending)} files locally "
+          f"(whisper:{args.model or DEFAULT_MODEL}, {args.workers} worker(s))")
     t0 = time.time()
 
     errors: list[tuple[Path, str]] = []
@@ -89,9 +110,10 @@ def main() -> None:
                 transcribe_one,
                 video=v,
                 edit_dir=edit_dir,
-                api_key=api_key,
                 language=args.language,
                 num_speakers=args.num_speakers,
+                model_name=args.model,
+                device=args.device,
                 verbose=False,
             ): v
             for v in pending
