@@ -16,7 +16,7 @@ Usage in a scene:
 
     class NarratedScene(VoiceoverScene):
         def construct(self):
-            self.set_speech_service(VoiceboxService(profile="Michael kokoro"))
+            self.set_speech_service(VoiceboxService(profile="Jomerv2"))
             with self.voiceover(text="Here is a circle.") as tracker:
                 self.play(Create(Circle()), run_time=tracker.duration)
 
@@ -25,7 +25,12 @@ Requires the Voicebox app to be RUNNING — it is a desktop app, not a daemon.
 
 Env:
     VOICEBOX_URL      default http://127.0.0.1:17493
-    VOICEBOX_PROFILE  default "Michael kokoro"
+    VOICEBOX_PROFILE  default "Jomerv2" (set 2026-08-17, was "Ryan Qen" for a few
+                       hours, before that "Michael kokoro" — Jomerv2 is a cloned
+                       profile of the account owner's own voice, cleared for
+                       published output per [[voicebox]] ("for public audio use
+                       Jomer/Jomerv2... or a preset") — unlike SPD/SPDslow below,
+                       it is NOT in BLOCKED_PROFILES
     VOICEBOX_ENGINE   default None (use the profile's own default engine)
 """
 
@@ -33,13 +38,14 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import time
 from pathlib import Path
 
 import requests
 
 BASE_URL = os.environ.get("VOICEBOX_URL", "http://127.0.0.1:17493").rstrip("/")
-DEFAULT_PROFILE = os.environ.get("VOICEBOX_PROFILE", "Michael kokoro")
+DEFAULT_PROFILE = os.environ.get("VOICEBOX_PROFILE", "Jomerv2")
 DEFAULT_ENGINE = os.environ.get("VOICEBOX_ENGINE") or None
 CLIENT_ID = "video-use"
 
@@ -124,7 +130,24 @@ def synthesize(
     # NOT fall back to the profile's own engine — it silently forces qwen, and a
     # preset profile then 400s ("only supports engine 'kokoro'"). Always send an
     # explicit engine, defaulting to whatever the profile was built for.
-    body["engine"] = engine or prof.get("default_engine") or "kokoro"
+    #
+    # Cloned profiles can have default_engine=None (Jomer/Jomerv2 both do, per a
+    # live /profiles check 2026-08-17) — a plain preset fallback of "kokoro" then
+    # 400s with "Engine 'kokoro' does not support cloned voice profiles". Found
+    # running the first real cloned-voice generation through this module. Per
+    # this vault's own voicebox.md ("Qwen is the default for anything published"
+    # — Chatterbox was evaluated and demoted, luxtts is the ambient-narration
+    # choice for SPD/Jarvis specifically, not the general cloned-voice default),
+    # a cloned profile with no explicit engine falls back to "qwen", not "kokoro".
+    if engine:
+        resolved_engine = engine
+    elif prof.get("default_engine"):
+        resolved_engine = prof["default_engine"]
+    elif prof.get("voice_type") == "cloned":
+        resolved_engine = "qwen"
+    else:
+        resolved_engine = "kokoro"
+    body["engine"] = resolved_engine
     if instruct:
         body["instruct"] = instruct
 
@@ -169,6 +192,22 @@ def synthesize(
     if out_path.stat().st_size == 0:
         raise VoiceboxError(f"/audio/{gen_id} returned an empty body")
     return out_path
+
+
+def _to_mp3(src: Path, dest: Path) -> Path:
+    """Transcode via ffmpeg. manim-voiceover's tracker hardcodes mutagen.MP3()
+    to read duration (services/base.py -> tracker.py get_duration), regardless
+    of what extension a SpeechService actually writes. Voicebox's /audio
+    endpoint returns wav, so every generation must be converted or every
+    scene's `tracker.duration` throws HeaderNotFoundError. Found the hard way
+    running the first real scene through this integration (2026-08-17) — the
+    standalone synthesize()->wav round-trip was verified back on 2026-08-13,
+    but never through manim_voiceover's own duration path until now."""
+    subprocess.run(
+        ["ffmpeg", "-y", "-i", str(src), "-codec:a", "libmp3lame", "-qscale:a", "2", str(dest)],
+        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    return dest
 
 
 # --------------------------------------------------------------------------
@@ -229,22 +268,27 @@ def VoiceboxService(*args, **kwargs):  # noqa: N802 — reads as a class at call
             if cached is not None:
                 return cached
 
-            audio_name = path if path is not None else (
-                self.get_audio_basename(input_data) + ".wav"
-            )
+            basename = Path(path).stem if path is not None else self.get_audio_basename(input_data)
+            wav_path = Path(cache_dir) / f"{basename}.wav"
+            mp3_name = f"{basename}.mp3"
+
             synthesize(
                 text=text,
-                out_path=Path(cache_dir) / audio_name,
+                out_path=wav_path,
                 profile=self.profile,
                 engine=self.engine,
                 language=self.language,
                 instruct=self.instruct,
             )
+            # manim-voiceover's tracker always reads duration via mutagen.MP3(),
+            # regardless of the extension a service writes — see _to_mp3's docstring.
+            _to_mp3(wav_path, Path(cache_dir) / mp3_name)
+            wav_path.unlink()
 
             return {
                 "input_text": text,
                 "input_data": input_data,
-                "original_audio": audio_name,
+                "original_audio": mp3_name,
             }
 
     return _VoiceboxService(*args, **kwargs)
