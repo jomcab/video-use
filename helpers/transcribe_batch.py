@@ -64,7 +64,14 @@ def main() -> None:
         "--device",
         type=str,
         default=None,
-        help="torch device (default: cpu). 'mps' is unreliable for Whisper.",
+        help="torch device (default: cpu). openai backend only; 'mps' is unreliable for openai-whisper.",
+    )
+    ap.add_argument(
+        "--backend",
+        type=str,
+        default=None,
+        choices=["auto", "mlx", "openai"],
+        help="Whisper backend (default: auto). 'auto' picks mlx on Apple Silicon when installed.",
     )
     ap.add_argument(
         "--language",

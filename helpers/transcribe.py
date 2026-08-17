@@ -3,10 +3,23 @@
 Local replacement for the ElevenLabs Scribe backend this repo shipped with.
 Nothing leaves the machine and there is no API key.
 
-Extracts mono 16kHz audio via ffmpeg, runs openai-whisper with
-`word_timestamps=True`, and writes a Scribe-compatible payload to
-<edit_dir>/transcripts/<video_stem>.json so `pack_transcripts.py` and the
-rest of the pipeline keep working untouched.
+Extracts mono 16kHz audio via ffmpeg, runs Whisper with `word_timestamps=True`,
+and writes a Scribe-compatible payload to <edit_dir>/transcripts/<video_stem>.json
+so `pack_transcripts.py` and the rest of the pipeline keep working untouched.
+
+TWO BACKENDS, one output shape. Both produce the same `segments[].words[]`
+structure that `to_scribe_shape()` reads, so the swap below is invisible to
+everything downstream:
+
+  - **mlx**    — `mlx-whisper`, runs on Apple's MLX (GPU/ANE), not torch/CPU.
+                 Default when available (this machine: M1 Pro, arm64 Darwin).
+  - **openai** — the original `openai-whisper` (torch, CPU by default).
+                 Fallback when mlx-whisper isn't installed or isn't Apple
+                 Silicon — also selectable explicitly, see Config below.
+
+Adopted from a comparison against `Moh4696/freecut` (a fork of this repo's
+upstream that made the same backend pluggable) — 2026-08-17. freecut itself
+wasn't installed; its one genuinely portable idea was.
 
 Output shape (the subset pack_transcripts.py actually reads):
 
@@ -23,8 +36,15 @@ WHAT THIS BACKEND DOES NOT DO (see PARITY notes below):
                              an initial_prompt, but it is not Scribe-exact
 
 Config (env):
-    VIDEO_USE_WHISPER_MODEL   default "small"  (try "turbo" for better accuracy)
-    VIDEO_USE_WHISPER_DEVICE  default "cpu"    ("mps" is unreliable for Whisper)
+    VIDEO_USE_WHISPER_BACKEND  default "auto"   ("mlx" | "openai" | "auto" —
+                                                  auto picks mlx on arm64 Darwin
+                                                  when mlx-whisper is installed,
+                                                  else falls back to openai)
+    VIDEO_USE_WHISPER_MODEL    default "small"  (try "turbo" for better accuracy)
+    VIDEO_USE_WHISPER_DEVICE   default "cpu"    (openai backend only; "mps" is
+                                                  unreliable for openai-whisper —
+                                                  that unreliability is exactly
+                                                  why the mlx backend exists)
     VIDEO_USE_WHISPER_VERBATIM  "0" disables the filler-preserving prompt
 
 Usage:
@@ -32,6 +52,7 @@ Usage:
     python helpers/transcribe.py <video_path> --edit-dir /custom/edit
     python helpers/transcribe.py <video_path> --language en
     python helpers/transcribe.py <video_path> --model turbo
+    python helpers/transcribe.py <video_path> --backend openai
 """
 
 from __future__ import annotations
@@ -39,6 +60,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import platform
 import subprocess
 import sys
 import tempfile
@@ -50,6 +72,38 @@ BACKEND = "whisper-local"
 
 DEFAULT_MODEL = os.environ.get("VIDEO_USE_WHISPER_MODEL", "small")
 DEFAULT_DEVICE = os.environ.get("VIDEO_USE_WHISPER_DEVICE", "cpu")
+DEFAULT_BACKEND = os.environ.get("VIDEO_USE_WHISPER_BACKEND", "auto")
+
+# mlx-community's Whisper conversions, keyed the same as openai's model names
+# so --model turbo/small/etc. means the same thing on either backend. Verified
+# against the live HF API 2026-08-17, not guessed.
+MLX_MODEL_REPOS = {
+    "tiny": "mlx-community/whisper-tiny-mlx",
+    "base": "mlx-community/whisper-base-mlx",
+    "small": "mlx-community/whisper-small-mlx",
+    "medium": "mlx-community/whisper-medium-mlx",
+    "turbo": "mlx-community/whisper-turbo",
+    "large-v3": "mlx-community/whisper-large-v3-mlx",
+    "large": "mlx-community/whisper-large-v3-mlx",
+}
+
+
+def _mlx_available() -> bool:
+    try:
+        import mlx_whisper  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def resolve_backend(explicit: str | None = None) -> str:
+    """"auto" -> mlx on arm64 Darwin if mlx-whisper is importable, else openai."""
+    backend = explicit or DEFAULT_BACKEND
+    if backend != "auto":
+        return backend
+    if platform.system() == "Darwin" and platform.machine() == "arm64" and _mlx_available():
+        return "mlx"
+    return "openai"
 
 # Whisper is trained on clean, punctuated text and will happily drop "um" and
 # "uh" — which is a problem here, because removing fillers is a decision the
@@ -72,6 +126,8 @@ def load_api_key() -> str:
 
 
 def _get_model(name: str, device: str):
+    """openai-whisper only. mlx_whisper.transcribe() loads its own model
+    internally per call — see _transcribe_mlx for that tradeoff."""
     key = f"{name}:{device}"
     with _model_lock:
         if key not in _model_cache:
@@ -79,6 +135,57 @@ def _get_model(name: str, device: str):
 
             _model_cache[key] = whisper.load_model(name, device=device)
         return _model_cache[key]
+
+
+def _transcribe_openai(audio: Path, model_name: str, device: str,
+                        language: str | None, verbatim_prompt: str | None) -> dict:
+    model = _get_model(model_name, device)
+    opts: dict = {
+        "word_timestamps": True,
+        "condition_on_previous_text": False,  # stops one take's text bleeding into the next
+        "verbose": None,
+    }
+    if language:
+        opts["language"] = language
+    if verbatim_prompt:
+        opts["initial_prompt"] = verbatim_prompt
+    if device == "cpu":
+        opts["fp16"] = False  # fp16 on CPU warns and falls back anyway
+
+    # Serialized: whisper is not concurrency-safe and this is compute-bound.
+    with _model_lock:
+        return model.transcribe(str(audio), **opts)
+
+
+def _transcribe_mlx(audio: Path, model_name: str,
+                     language: str | None, verbatim_prompt: str | None) -> dict:
+    """mlx-whisper: runs on MLX (GPU/ANE), not torch — no device/fp16 flags.
+
+    KNOWN TRADEOFF: mlx_whisper.transcribe() loads the model from the local
+    HF cache on every call rather than keeping one resident like openai's
+    whisper.load_model() does. On a single-video run this is noise; on
+    transcribe_batch.py's multi-file loop it's a small, repeated per-file
+    reload cost. Not worth fixing here — this swap is a backend change, not
+    a batch-pipeline redesign — but recorded per this repo's own discipline
+    of writing tradeoffs down instead of papering over them.
+    """
+    import mlx_whisper  # imported lazily, same reasoning as _get_model's import
+
+    repo = MLX_MODEL_REPOS.get(model_name, model_name)  # "/" in model_name -> pass through as a raw HF repo
+    kwargs: dict = {
+        "path_or_hf_repo": repo,
+        "word_timestamps": True,
+        "condition_on_previous_text": False,
+        "verbose": None,
+    }
+    if language:
+        kwargs["language"] = language
+    if verbatim_prompt:
+        kwargs["initial_prompt"] = verbatim_prompt
+
+    # No _model_lock needed: mlx_whisper holds no shared mutable model state
+    # across calls the way openai's cached model object does.
+    return mlx_whisper.transcribe(str(audio), **kwargs)
 
 
 def extract_audio(video_path: Path, dest: Path) -> None:
@@ -90,7 +197,7 @@ def extract_audio(video_path: Path, dest: Path) -> None:
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def to_scribe_shape(result: dict, num_speakers: int | None = None) -> dict:
+def to_scribe_shape(result: dict, num_speakers: int | None = None, backend: str = BACKEND) -> dict:
     """Convert a whisper result into the Scribe response shape.
 
     Scribe interleaves 'word' and 'spacing' entries; the phrase grouper in
@@ -134,8 +241,9 @@ def to_scribe_shape(result: dict, num_speakers: int | None = None) -> dict:
         "language_code": result.get("language"),
         "text": (result.get("text") or "").strip(),
         "words": words,
-        # Provenance, so a cached transcript is never mistaken for a Scribe one.
-        "_backend": BACKEND,
+        # Provenance, so a cached transcript is never mistaken for a Scribe
+        # one — or, now, for the *other* local backend's output.
+        "_backend": backend,
         "_diarization": False,
         "_audio_events": False,
         "_num_speakers_requested": num_speakers,
@@ -151,11 +259,13 @@ def transcribe_one(
     verbose: bool = True,
     model_name: str | None = None,
     device: str | None = None,
+    backend: str | None = None,
 ) -> Path:
     """Transcribe a single video locally. Returns path to transcript JSON.
 
     Cached: returns the existing path immediately if the transcript exists.
     `api_key` is accepted and ignored — signature parity with the old backend.
+    `device` only applies to the openai backend; mlx has no device flag.
     """
     transcripts_dir = edit_dir / "transcripts"
     transcripts_dir.mkdir(parents=True, exist_ok=True)
@@ -168,6 +278,8 @@ def transcribe_one(
 
     model_name = model_name or DEFAULT_MODEL
     device = device or DEFAULT_DEVICE
+    resolved_backend = resolve_backend(backend)
+    verbatim_prompt = VERBATIM_PROMPT if os.environ.get("VIDEO_USE_WHISPER_VERBATIM", "1") != "0" else None
 
     if verbose:
         print(f"  extracting audio from {video.name}", flush=True)
@@ -179,28 +291,17 @@ def transcribe_one(
 
         if verbose:
             size_mb = audio.stat().st_size / (1024 * 1024)
+            where = "mlx" if resolved_backend == "mlx" else f"cpu-torch on {device}"
             print(f"  transcribing {video.stem}.wav ({size_mb:.1f} MB) "
-                  f"— whisper:{model_name} on {device}", flush=True)
+                  f"— whisper:{model_name} via {resolved_backend} ({where})", flush=True)
 
-        model = _get_model(model_name, device)
+        if resolved_backend == "mlx":
+            result = _transcribe_mlx(audio, model_name, language, verbatim_prompt)
+        else:
+            result = _transcribe_openai(audio, model_name, device, language, verbatim_prompt)
 
-        opts: dict = {
-            "word_timestamps": True,
-            "condition_on_previous_text": False,  # stops one take's text bleeding into the next
-            "verbose": None,
-        }
-        if language:
-            opts["language"] = language
-        if os.environ.get("VIDEO_USE_WHISPER_VERBATIM", "1") != "0":
-            opts["initial_prompt"] = VERBATIM_PROMPT
-        if device == "cpu":
-            opts["fp16"] = False  # fp16 on CPU warns and falls back anyway
-
-        # Serialized: whisper is not concurrency-safe and this is compute-bound.
-        with _model_lock:
-            result = model.transcribe(str(audio), **opts)
-
-    payload = to_scribe_shape(result, num_speakers=num_speakers)
+    payload = to_scribe_shape(result, num_speakers=num_speakers,
+                               backend=f"whisper-local-{resolved_backend}")
     out_path.write_text(json.dumps(payload, indent=2))
     dt = time.time() - t0
 
@@ -246,7 +347,16 @@ def main() -> None:
         "--device",
         type=str,
         default=None,
-        help=f"torch device (default: {DEFAULT_DEVICE}). 'mps' is unreliable for Whisper.",
+        help=f"torch device (default: {DEFAULT_DEVICE}). openai backend only; "
+             "'mps' is unreliable for openai-whisper — that's what the mlx backend is for.",
+    )
+    ap.add_argument(
+        "--backend",
+        type=str,
+        default=None,
+        choices=["auto", "mlx", "openai"],
+        help=f"Whisper backend (default: {DEFAULT_BACKEND}). "
+             "'auto' picks mlx on Apple Silicon when mlx-whisper is installed, else openai.",
     )
     args = ap.parse_args()
 
@@ -261,6 +371,7 @@ def main() -> None:
         edit_dir=edit_dir,
         language=args.language,
         num_speakers=args.num_speakers,
+        backend=args.backend,
         model_name=args.model,
         device=args.device,
     )

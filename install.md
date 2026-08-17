@@ -11,13 +11,13 @@ Use this file only for first-time install or reconnect. For daily editing, read 
 
 You're setting up a conversation-driven video editor for the user. After install, the user drops raw footage into any folder, runs their agent (`claude`, `codex`, etc.) there, and says "edit these into a launch video." You do the rest by reading `SKILL.md`.
 
-> **This install is modified: transcription is LOCAL.** `helpers/transcribe.py` calls openai-whisper instead of ElevenLabs Scribe and emits the same JSON shape. **There is no API key step. Do not ask the user for an ElevenLabs key.**
+> **This install is modified: transcription is LOCAL.** `helpers/transcribe.py` calls Whisper (mlx-whisper on Apple Silicon by default, openai-whisper as the fallback/explicit choice) instead of ElevenLabs Scribe, and emits the same JSON shape either way. **There is no API key step. Do not ask the user for an ElevenLabs key.**
 
 Three things must exist on this machine:
 
 1. The `video-use` repo cloned somewhere stable.
 2. `ffmpeg` on `$PATH` (plus optional `yt-dlp` for online sources).
-3. `openai-whisper` + `torch` importable from the same Python that runs the helpers.
+3. A Whisper backend importable from the same Python that runs the helpers — `mlx_whisper` on Apple Silicon (the default `--backend auto` picks it up automatically), or `whisper` + `torch` (openai-whisper) everywhere else / as a fallback.
 
 And one thing must be true about the current agent:
 
@@ -93,16 +93,23 @@ If you can't tell which agent you're in, ask the user once: "which agent am I ru
 
 ### 5. Local transcription (no API key)
 
-Transcription runs on-device via openai-whisper. Nothing uploads, nothing costs money, and there is no key to manage.
+Transcription runs on-device via Whisper — **mlx-whisper on Apple Silicon by default**, openai-whisper as the fallback or explicit choice elsewhere. Nothing uploads, nothing costs money, and there is no key to manage.
 
 ```bash
+# Apple Silicon (what --backend auto picks):
+python3 -c "import mlx_whisper" || python3 -m pip install mlx-whisper
+
+# Fallback / explicit --backend openai / non-Apple-Silicon machines:
 python3 -c "import whisper, torch; print('whisper ok', torch.__version__)" \
   || python3 -m pip install openai-whisper
 ```
 
-The first transcription downloads the chosen model into `~/.cache/whisper` (`small` ≈ 460 MB). Pre-warm it if you'd rather not have that happen mid-session:
+Both are safe to have installed at once — `--backend auto` prefers mlx when it's importable and the machine is arm64 Darwin, otherwise it falls back to openai automatically. The first transcription per backend downloads the chosen model (mlx: from the `mlx-community` org on Hugging Face, into the HF cache; openai: into `~/.cache/whisper`; `small` ≈ 460 MB either way). Pre-warm if you'd rather not have that happen mid-session:
 
 ```bash
+# mlx:
+python3 -c "import mlx_whisper; mlx_whisper.transcribe('/dev/null', path_or_hf_repo='mlx-community/whisper-small-mlx')" 2>/dev/null  # triggers the download; the transcribe call itself will error on /dev/null, that's fine
+# openai:
 python3 -c "import whisper; whisper.load_model('small')"
 ```
 
@@ -110,9 +117,10 @@ Config lives in the environment, not a `.env`:
 
 | Var | Default | Notes |
 |---|---|---|
-| `VIDEO_USE_WHISPER_MODEL` | `small` | `turbo` is notably more accurate and slower |
-| `VIDEO_USE_WHISPER_DEVICE` | `cpu` | `mps` is unreliable for Whisper on Apple Silicon |
-| `VIDEO_USE_WHISPER_VERBATIM` | `1` | `0` drops the filler-preserving `initial_prompt` |
+| `VIDEO_USE_WHISPER_BACKEND` | `auto` | `mlx` \| `openai` \| `auto` — auto picks mlx on Apple Silicon when installed |
+| `VIDEO_USE_WHISPER_MODEL` | `small` | `turbo` is notably more accurate and slower, both backends |
+| `VIDEO_USE_WHISPER_DEVICE` | `cpu` | **openai backend only** — mlx has no device flag (it always uses GPU/ANE). `mps` is unreliable for openai-whisper specifically |
+| `VIDEO_USE_WHISPER_VERBATIM` | `1` | `0` drops the filler-preserving `initial_prompt`, both backends |
 
 ### 6. Verify end-to-end
 

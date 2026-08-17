@@ -59,8 +59,8 @@ The skill lives in `video-use/`. User footage lives wherever they put it. All se
 
 First-time install lives in `install.md` (clone, deps, ffmpeg, skill registration). Don't re-run it every session; on cold start just verify:
 
-- **No API key is needed.** This install runs transcription **locally** — `helpers/transcribe.py` was rewritten to call openai-whisper and emit Scribe-shaped JSON. **Never ask the user for an ElevenLabs key**, and never re-introduce a hosted-ASR call. If a transcript fails, the fix is a Whisper/ffmpeg fix, not a key.
-- `python3 -c "import whisper"` succeeds (openai-whisper installed).
+- **No API key is needed.** This install runs transcription **locally** — `helpers/transcribe.py` was rewritten to call Whisper and emit Scribe-shaped JSON, on a **pluggable backend** (mlx-whisper or openai-whisper, see below). **Never ask the user for an ElevenLabs key**, and never re-introduce a hosted-ASR call. If a transcript fails, the fix is a Whisper/ffmpeg fix, not a key.
+- `python3 -c "import mlx_whisper"` (Apple Silicon default) or `python3 -c "import whisper"` (fallback) succeeds — whichever `--backend auto` will pick on this machine.
 - `ffmpeg` + `ffprobe` on PATH.
 - Python deps installed (`uv sync` or `pip install -e .` inside the repo).
 - Node.js + npm available if the session needs HyperFrames or Remotion slots. HyperFrames currently requires Node.js 22+.
@@ -72,8 +72,8 @@ Helpers (`helpers/transcribe.py`, `helpers/render.py`, etc.) live alongside this
 
 ## Helpers
 
-- **`transcribe.py <video>`** — single-file **local Whisper** call, output in Scribe's JSON shape. `--model` (default `small`; `turbo` is more accurate and slower), `--language en` to skip detection, `--device`. Cached. `--num-speakers` is accepted but inert — no diarization in this backend.
-- **`transcribe_batch.py <videos_dir>`** — sequential local transcription over a directory. Use for multi-take. **Workers default to 1 on purpose**: local transcription is compute-bound and shares one model, so more workers only queue.
+- **`transcribe.py <video>`** — single-file **local Whisper** call, output in Scribe's JSON shape. `--model` (default `small`; `turbo` is more accurate and slower), `--backend` (`auto`|`mlx`|`openai`, default `auto`), `--language en` to skip detection, `--device` (openai backend only). Cached. `--num-speakers` is accepted but inert — no diarization in either local backend.
+- **`transcribe_batch.py <videos_dir>`** — sequential local transcription over a directory. Use for multi-take. Same `--backend` flag as `transcribe.py`. **Workers default to 1 on purpose**: local transcription is compute-bound and shares one model, so more workers only queue.
 - **`pack_transcripts.py --edit-dir <dir>`** — `transcripts/*.json` → `takes_packed.md` (phrase-level, break on silence ≥ 0.5s).
 - **`timeline_view.py <video> <start> <end>`** — filmstrip + waveform PNG. On-demand visual drill-down. **Not a scan tool** — use it at decision points, not constantly.
 - **`render.py <edl.json> -o <out>`** — per-segment extract → concat → overlays (PTS-shifted) → subtitles LAST. `--preview` for 720p fast. `--build-subtitles` to generate master.srt inline.
@@ -81,7 +81,9 @@ Helpers (`helpers/transcribe.py`, `helpers/render.py`, etc.) live alongside this
 
 ## Transcription backend (local Whisper — read before trusting a transcript)
 
-Upstream shipped this repo on ElevenLabs Scribe. **This install replaced that with local openai-whisper**, keeping Scribe's exact JSON shape so `pack_transcripts.py`, `timeline_view.py`, and `render.py` are untouched. Transcripts carry `"_backend": "whisper-local"` — check that field before assuming a cached transcript came from Scribe.
+Upstream shipped this repo on ElevenLabs Scribe. **This install replaced that with local Whisper**, keeping Scribe's exact JSON shape so `pack_transcripts.py`, `timeline_view.py`, and `render.py` are untouched. Transcripts carry `"_backend": "whisper-local-mlx"` or `"whisper-local-openai"` — check that field before assuming a cached transcript came from Scribe (or from the other local backend).
+
+**Two local backends, picked automatically.** `--backend auto` (the default) uses **mlx-whisper** on Apple Silicon when it's installed — MLX runs on the GPU/ANE, not CPU-bound torch — and falls back to **openai-whisper** otherwise or when explicitly requested with `--backend openai`. Both emit byte-for-byte identical `pack_transcripts.py` output on the same audio (verified 2026-08-17, see below); the swap only changes speed. Adopted from comparing against `Moh4696/freecut`, a fork of upstream that made this same backend pluggable — the fork itself wasn't installed, this one idea from it was.
 
 **What is unchanged:** word-level timestamps, `spacing` entries synthesized from inter-word gaps (so phrase grouping on silence works identically), per-source caching, the `{start, end, text, type, speaker_id}` contract.
 
@@ -93,9 +95,9 @@ Upstream shipped this repo on ElevenLabs Scribe. **This install replaced that wi
 | **Audio-event tags** | No `(laughter)`, `(applause)`, `(sigh)` entries. Reaction beats are invisible in `takes_packed.md`. | `timeline_view` on any suspicious gap — a laugh is obvious in the waveform and invisible in the text. |
 | **Guaranteed verbatim fillers** | Whisper trims some "um"/"uh". Biased back with a disfluent `initial_prompt`, which works in testing but isn't a guarantee. | Never claiming a take was clean from the transcript alone. The gaps are still accurate even when the filler word isn't written. |
 
-**Speed:** roughly realtime on `small`/CPU (a 10s clip took 11s including model load; the model then stays warm for the rest of the batch). A 20-minute source is a coffee break, not a second. Budget for it in multi-take sessions and transcribe once — Hard Rule 9 matters more here than it did on a hosted API.
+**Speed:** on a 12.4s fixture, mlx ran **3.1s warm** (~4× realtime) vs. openai-whisper's **6.7s** (~1.8× realtime) on the same CPU — mlx roughly **2.2× faster** on this machine, measured, not assumed. First mlx run per model also pays a one-time download from the mlx-community HF repos (~11s for `small`); cached after that. Budget transcription time in multi-take sessions regardless of backend and transcribe once — Hard Rule 9 matters more here than it did on a hosted API.
 
-**Tuning:** `VIDEO_USE_WHISPER_MODEL` (default `small`), `VIDEO_USE_WHISPER_DEVICE` (default `cpu`; `mps` is unreliable for Whisper), `VIDEO_USE_WHISPER_VERBATIM=0` to drop the filler-preserving prompt.
+**Tuning:** `VIDEO_USE_WHISPER_BACKEND` (default `auto`), `VIDEO_USE_WHISPER_MODEL` (default `small`), `VIDEO_USE_WHISPER_DEVICE` (openai backend only, default `cpu`; `mps` is unreliable for openai-whisper — that unreliability is exactly why the mlx backend exists), `VIDEO_USE_WHISPER_VERBATIM=0` to drop the filler-preserving prompt.
 
 For animations, create `<edit>/animations/slot_<id>/` with `Bash` and spawn a sub-agent via the `Agent` tool.
 
@@ -329,7 +331,7 @@ Things that consistently fail regardless of style:
 - **Hierarchical pre-computed codec formats** with USABILITY / tone tags / shot layers. Over-engineering. Derive from the transcript at decision time.
 - **Hand-tuned moment-scoring functions.** The LLM picks better than any heuristic you'll write.
 - **Whisper SRT / phrase-level output.** Loses sub-second gap data. Always word-level.
-- ~~**Running Whisper locally on CPU.** Slow and it normalizes fillers. Use hosted Scribe.~~ **Overridden deliberately in this install — this is now the backend.** Upstream's objection is real and unrefuted: local Whisper *is* slower (~1.1× realtime on `small`/CPU here) and it *does* trim fillers unless prompted. It was accepted anyway, for a local-only, key-free, zero-cost pipeline. **Do not "fix" this by reaching for a hosted API.** Mitigate within the local backend instead: `--model turbo` for accuracy, wider cut padding for timestamp drift, and the waveform for anything the transcript won't tell you. See *Transcription backend* below for exactly what was given up.
+- ~~**Running Whisper locally on CPU.** Slow and it normalizes fillers. Use hosted Scribe.~~ **Overridden deliberately in this install — this is now the backend.** Upstream's objection is real and unrefuted for the openai/CPU path specifically (~1.1× realtime on `small`/CPU) and it *does* trim fillers unless prompted. It was accepted anyway, for a local-only, key-free, zero-cost pipeline. ~~**2026-08-17 update:**~~ the CPU-slowness half of the objection no longer applies on Apple Silicon — `--backend auto` now defaults to mlx-whisper (GPU/ANE, not CPU-bound torch), measured ~2.2× faster than the openai path on the same machine. The filler-trimming tradeoff is unchanged; it's a Whisper-model property, not a backend-speed property. **Do not "fix" either by reaching for a hosted API.** Mitigate within the local backend instead: `--model turbo` for accuracy, wider cut padding for timestamp drift, and the waveform for anything the transcript won't tell you. See *Transcription backend* below for exactly what was given up.
 - **Burning subtitles into base before compositing overlays.** Overlays hide them. (Hard Rule 1.)
 - **Single-pass filtergraph when you have overlays.** Double re-encodes. Use per-segment extract → concat.
 - **Linear animation easing.** Looks robotic. Always cubic.
