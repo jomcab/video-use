@@ -349,6 +349,27 @@ lead-in cue lists (`OLD_CUES`/`NEW_CUES`/`NEW_LINE_CUES`/`UNATTRIBUTED_QUOTE`) l
 + EOF+1 sentinel), `PROFILE`, the cue lists, `EMPHASIS_EMOJI_MAP`, and any
 `KNOWN_FALSE_POSITIVES` for the QA gate. Start from `lesson.template.py`.
 
+**Chatterbox input length — the reliability cliff** (measured across the M1 L2 + L1
+builds; `_legacy/gen_v2.log` / `gen_v3.log`). The dominant TTS failure is a
+**silently dropped contiguous run of lines** (`ratio` falls to 0.55–0.87, a span of
+lines transcribes as zero-match), and it scales with how much text is in one
+`/generate` call:
+
+| words in one call | behaviour |
+|---|---|
+| **≤ ~168** | passes first try; occasional single reroll |
+| ~170–210 | usually needs 1–3 rerolls |
+| ~230–280 | **almost always exhausts all 4 retries**, *then* falls back to chunks anyway — 4 wasted 60–90s generations. 245 w failed 4/4 on two separate runs; 277 w scraped through on attempt 3 |
+| < ~10 (a line alone) | separate instability — hard-crash or a hallucinated prepended word |
+
+Sweet spot is **~40–120 words per call**; every chunk that verified first-try was
+≤ 66 w. List-heavy sections (many short quoted lines) drop worse than flowing prose at
+the same word count. So: **author `raw.md` sections at ≲ 150 words** (≈ 45–55 s of
+narration, one comfortable scene), and `generate.py` enforces it —
+`WHOLE_MAX_WORDS = 168` skips the doomed whole-section attempt above the cliff and
+goes straight to `CHUNK_MAX_WORDS = 110` / 6-line chunks. Don't reach for a hosted
+TTS to dodge this; shorten the input.
+
 **Gotchas** (all silent failures — full list in `lesson-narration/README.md`):
 `fix_gaps` before the final `align`; QA is per-line not per-section (TTS garbles or
 substitutes single lines and still reports `completed`); `build.py` re-runs the whole
