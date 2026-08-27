@@ -133,7 +133,7 @@ For animations, create `<edit>/animations/slot_<id>/` with `Bash` and spawn a su
    **For any TTS-generated narration, self-eval MUST also check what was actually SAID, not just word counts.** A user found five distinct content defects by ear (2026-08-27) in a video whose every section had already passed a two-sided word-count band check — the aggregate ratio hides a single wrong line when other lines run slightly long and absorb the deficit. Listening to the whole thing yourself before presenting it doesn't scale (the video itself is 5-10+ minutes), so this has to be mechanical. Four checks, and none of them substitutes for another:
    - **Per-line content fidelity.** Re-transcribe the final narration and, for each SCRIPT line, measure what fraction of that line's own words are actually found in the spoken audio (sequence-match script tokens against spoken tokens; a single matched token is enough to place the line in time, but the fraction is the correctness signal). A line under ~85% is either garbled ("Stop Wearing Your Old Failure Costumes." spoken as "One of the most year old failure costumes."), replaced with a nearby line's audio ("We're describing them more accurately." spoken as a verbatim repeat of the previous sentence), or fully dropped (a near-zero-duration window squeezed between two correctly-matched neighbours is the signature of a dropped line, not a fast one).
    - **Per-line insertion/stutter.** Content fidelity alone misses a duplicated PHRASE, because every real word is still technically present — "trains regularly, understands their" said twice still contains every script word, so a presence-only check reads 100%. Catch it by counting how many words were actually spoken inside that line's own time window and comparing to the line's script word count; a line running >1.2x its expected word density is a stutter, independent of whether every individual word matched.
-   - **Single-word stutter.** The density check above still misses a *one-word* doubling ("…the same time. time. Those…", "…and understanding understanding why…") — +1 word is under every ratio/insertion floor and the word is in the script once. Scan the whole spoken transcript for adjacent same-token pairs with a sub-350 ms gap; a genuine scripted repeat is never that close. Fix by regenerating (it's stochastic) or splicing the echo out. Found twice on one M1 L1 build, both invisible to the section QA gate.
+   - **Single-word stutter.** The density check above still misses a *one-word* doubling ("…the same time. time. Those…") — +1 word is under every ratio/insertion floor and the word is in the script once. Scan the spoken transcript for adjacent same-token pairs with a sub-350 ms gap. **Transcribe this scan with `medium`, not `small`** — `small` both mis-hears words and hallucinates a lone doubling on longer files, so a `small`-based stutter hit must be re-checked against `medium` on the same audio before you believe it (one M1 L1 "stutter" was purely a `small` transcription artifact; the audio was clean). A genuine echo persists across models; fix it by regenerating (stochastic) or splicing.
    - **Rushed sentence boundaries.** Measure the gap between every sentence-ending `.`/`!`/`?` and the next word. Chatterbox sometimes swallows the pause a period is supposed to buy — a healthy full-stop gap in a given take runs a few hundred ms; anything under ~150ms reads as the narrator not breathing. Don't try to fix this by regenerating and hoping for a better take (prosody is stochastic and there's no lever to request "more pause here" — see `writing-for-tts.md`); splice in silence deterministically at the exact short-gap timestamp instead.
    - **Two-sided aggregate band** (kept from the generation-time check, e.g. 0.93–1.12× script word count) as a fast first pass, not a substitute for the per-line checks above.
 
@@ -384,16 +384,22 @@ QA gate so a hand-spliced wav can't sneak through; only missing
 `generate.py`'s last-resort line pass keeps the best take rather than aborting the
 run.
 
-**Single-word stutters** (`"…at the same time. time. Those…"`, `"…and understanding
-understanding why…"`) are a distinct TTS defect that **every earlier QA signal
-misses** — the word is in the script once (match_frac 1.00), it's only +1 word (under
-the insertion floor of 3 and inside the band), and `dedupe_hallucination_runs` only
-collapses runs > 3. `qa.find_stutter_dups` (adjacent same-token, gap < 350 ms) is now
-a hard-fail in both `generate.py` and `build.py`; a real scripted repeat is never
-adjacent with a sub-350 ms gap so its false-positive rate is ~0. Both m1l1 cases
-were an ~0–80 ms echo right after the real word and only surfaced in the step-7
-self-eval on the finished render — **always run that scan** ("For any TTS-generated
-narration" in step 7 of The process), it caught what the gate didn't.
+**Single-word stutters** (`"…at the same time. time. Those…"`) are a TTS defect that
+**every content-fidelity signal misses** — the word is in the script once (match_frac
+1.00), it's +1 word (under the insertion floor of 3, inside the band), and
+`dedupe_hallucination_runs` only collapses runs > 3. `qa.find_stutter_dups` (adjacent
+same-token, gap < 350 ms) is a hard-fail in `generate.py` and `build.py`. §01's
+`"time. time."` was real (an ~80 ms echo); regenerating the section cleared it.
+
+**But `small` (the default model) also HALLUCINATES that exact defect.** §06's
+`"understanding understanding"` fired the same check on the finished render — and the
+audio was clean, proven by re-transcribing the same wav with `medium` (twice: full
+file and a 10 s clip, both single "understanding"). `small`'s per-word *gaps* are fine
+for placing a reveal (align.py keeps using it), but it mis-hears words and invents
+doublings on longer files. So **`build.py`'s QA gate transcribes with `medium`**
+(`QA_MODEL`, ~15 s/section, cached at `transcripts/<slug>.qa.json`) — gating a 15-min
+render on `small` produces false ABORTs. Run the step-7 self-eval scan with `medium`
+too.
 
 ## Output spec
 
