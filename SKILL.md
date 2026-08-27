@@ -37,6 +37,12 @@ These are the things where deviation produces silent failures or broken output. 
 
 **Also worth a listen, not just a look:** a TTS backend can leave a trailing artifact (breath noise, a glitch burst) *after* the real end of speech, separated by a natural pause — it reads as silence in a coarse duration check and only shows up as a `silencedetect` blip or an audible defect on playback. When a generated narration line sounds off at the tail, run `silencedetect` at a moderate threshold (~-20 to -25dB) over the raw generation and look for an isolated blip after the last real speech segment, rather than assuming the file is clean because it decoded without error.
 
+**Writing the narration text itself is a separate skill from editing it — read `writing-for-tts.md`** (`wiki/Domains/engineering/writing-for-tts.md` in this vault) before scripting any TTS-driven narration for a Chatterbox-family engine, not just when something already sounds wrong. Failure modes caught late enough to be worth flagging here specifically because they're invisible until you listen for them: (1) a section title or standalone header fed to TTS as its own line, with no terminal punctuation, gets spoken but the engine often does not insert the pause before running into the next line — always append a period to a title/header in the TTS-input text (the on-screen/display text can stay unpunctuated); (2) a plain hyphen inside a compound adjective (`fitness-related`, `data-driven`) reads as an audible mid-word pause, not a joined word — strip it to a space in the TTS-input text before generating (again, leave the display text as-is); (3) sending a very short line (under ~3 words) to Chatterbox alone is unstable — it can hard-crash on a single word, or **hallucinate an extra word** onto a short quoted line (`"I'm lazy."` came back as `"Eureka, I'm lazy."`, `status: completed`, clean-decoding audio) — merge short lines into an adjacent line before synthesis, and gate completeness on a **band** (e.g. 0.93–1.12× the script's word count), not just a floor, or an insertion like this sails through undetected. All three are silent failures: the audio decodes fine and sounds *almost* right, which is exactly what makes them easy to ship unnoticed.
+
+**A word-count completeness gate can itself hallucinate on the audio it's checking — a different bug from any of the above, and it fires on audio that's actually fine.** Whisper (the transcription step used to verify narration) can loop on a few hundred milliseconds of near-silent trailing artifact and repeat one word dozens of times — one case transcribed 58 repeats of the same word inside 0.42 seconds, physically impossible for real speech, inflating a two-sided gate's ratio to 137% on a section whose real narration was correct (confirmed against the word-level alignment: the last real line landed exactly on schedule). Before regenerating audio because a gate failed, sanity-check whether the flagged word count is even physically possible for the clip's duration — if not, the bug is in the transcription step, not the generation, and the fix is to collapse repeated-word runs (cap at ~3) before computing the ratio, not to burn more TTS compute re-rendering audio that was never broken.
+
+**A Manim `Text()` mobject silently drops emoji glyphs** — no error, the character just doesn't render (confirmed 2026-08-26: Poppins/Pango produced a visible gap where an emoji should have been). If a slot calls for emoji (emphasis markers, reaction beats, decorative accents), don't fight the text renderer — rasterize the emoji separately and composite it as an `ImageMobject`. On macOS, native AppKit text drawing (`NSAttributedString` into an `NSImage`, saved as a transparent PNG via `pyobjc`) reliably renders full-color Apple emoji where Pillow's default build usually can't (no `raqm`/color-font support without a special compile). Cache the rendered PNG per (emoji, size) — it's a pure function of the two. One consequence: a stack/group container that mixes plain `VMobject` text with an `ImageMobject` emoji **must be a plain `Group`, not a `VGroup`** — `VGroup` rejects any non-`VMobject` child outright.
+
 Everything else in this document is a worked example. Deviate whenever the material calls for it.
 
 ## Directory layout
@@ -123,6 +129,14 @@ For animations, create `<edit>/animations/slot_<id>/` with `Bash` and spawn a su
    Also sample: first 2s, last 2s, and 2–3 mid-points — check grade consistency, subtitle readability, overall coherence. Run `ffprobe` on the output to verify duration matches the EDL expectation.
 
    If anything fails: fix → re-render → re-eval. **Cap at 3 self-eval passes** — if issues remain after 3, flag them to the user rather than looping forever. Only present the preview once the self-eval passes.
+
+   **For any TTS-generated narration, self-eval MUST also check what was actually SAID, not just word counts.** A user found five distinct content defects by ear (2026-08-27) in a video whose every section had already passed a two-sided word-count band check — the aggregate ratio hides a single wrong line when other lines run slightly long and absorb the deficit. Listening to the whole thing yourself before presenting it doesn't scale (the video itself is 5-10+ minutes), so this has to be mechanical. Four checks, and none of them substitutes for another:
+   - **Per-line content fidelity.** Re-transcribe the final narration and, for each SCRIPT line, measure what fraction of that line's own words are actually found in the spoken audio (sequence-match script tokens against spoken tokens; a single matched token is enough to place the line in time, but the fraction is the correctness signal). A line under ~85% is either garbled ("Stop Wearing Your Old Failure Costumes." spoken as "One of the most year old failure costumes."), replaced with a nearby line's audio ("We're describing them more accurately." spoken as a verbatim repeat of the previous sentence), or fully dropped (a near-zero-duration window squeezed between two correctly-matched neighbours is the signature of a dropped line, not a fast one).
+   - **Per-line insertion/stutter.** Content fidelity alone misses a duplicated PHRASE, because every real word is still technically present — "trains regularly, understands their" said twice still contains every script word, so a presence-only check reads 100%. Catch it by counting how many words were actually spoken inside that line's own time window and comparing to the line's script word count; a line running >1.2x its expected word density is a stutter, independent of whether every individual word matched.
+   - **Rushed sentence boundaries.** Measure the gap between every sentence-ending `.`/`!`/`?` and the next word. Chatterbox sometimes swallows the pause a period is supposed to buy — a healthy full-stop gap in a given take runs a few hundred ms; anything under ~150ms reads as the narrator not breathing. Don't try to fix this by regenerating and hoping for a better take (prosody is stochastic and there's no lever to request "more pause here" — see `writing-for-tts.md`); splice in silence deterministically at the exact short-gap timestamp instead.
+   - **Two-sided aggregate band** (kept from the generation-time check, e.g. 0.93–1.12× script word count) as a fast first pass, not a substitute for the per-line checks above.
+
+   Run this pass on the FINAL narration used in the FINAL render, after any line-level fixes or splices — a fix applied to raw narration and never re-verified is exactly how a defect survives to the next build. Treat it as gating: don't present a TTS-narrated video to the user until every section clears it.
 8. **Iterate + persist.** Natural-language feedback, re-plan, re-render. Never re-transcribe. Final render on confirmation. Append to `project.md`.
 
 ## Cut craft (techniques)
@@ -262,6 +276,8 @@ def ease_in_out_cubic(t):
 
 **Typing text anchor trick:** center on the FULL string's width, not the partial-string width — otherwise text slides left during reveal.
 
+**Text/Manim engines don't wrap on their own — a long line overflows the frame or a chip/card sideways, silently.** `Text()` (Manim), and most PIL/HyperFrames text draws, render one line unless you insert the newlines yourself. Two symptoms this produces if unhandled: (1) a long line clipped off both edges of the frame, (2) shrinking a long line down to fit — which makes every line on screen a different font size and reads as unpolished, since it's usually applied inconsistently across lines of different lengths. Fix both by **wrapping the string yourself** (e.g. Python `textwrap.wrap(text, width=N)` → join with `\n`) at one fixed font size, never by rescaling. `N` (characters per row) is font/size/frame-specific — measure it for your actual font+size+safe-width combo rather than assuming a number; **~45 chars/row was the measured cap for Poppins body text at font_size 34 inside a ~1.6-unit-margin card** on a 14.2-unit-wide frame in one project — a reusable *data point* to sanity-check against, not a constant to hardcode elsewhere. When any on-screen text element (title, card, chip, subtitle) is driven by real content of unknown/variable length rather than a fixed short label, check the longest string in your actual dataset against the frame *before* rendering everything — a smoke test on one element beats discovering the clip on line 200 of a rendered video.
+
 **Example palette** (the launch video — one aesthetic among infinite):
 - Background `(10, 10, 10)` near-black
 - Accent `#FF5A00` / `(255, 90, 0)` orange
@@ -286,6 +302,60 @@ This is one style. If the brand is warm and serif, use that. If it's colorful an
 10. **"Do not ask questions. If anything is ambiguous, pick the most obvious interpretation and proceed."**
 
 One sub-agent = one file (unique filenames, parallel agents don't overwrite each other).
+
+## Narrated lesson videos (script → TTS → word-synced Manim, no footage)
+
+A recurring job that is **not** footage editing: turn a written course lesson (or any
+script) into a narrated explainer where every on-screen line appears at the moment it
+is spoken. No filming. Narration is the spine; Manim scenes follow it. Done ≥3 times
+(Chiron welcome script; "Built By How You Live" M1 L2 then L1).
+
+**Do not reverse-engineer this from a finished `final.mp4`.** The pipeline is a
+committed, reusable engine plus one small config per lesson:
+
+```
+<videos_dir>/edit/
+  lesson-narration/     ← the engine, lesson-agnostic (split, generate, fix_gaps,
+                          align, scenes, build + brand/qa/emoji helpers). Never put
+                          lesson data here. Has its own README.md + lesson.template.py.
+  <lesson-id>/          ← one hermetic lesson: lesson.py (config) + raw.md + its own
+                          narration/ transcripts/ media/ alignment.json final.mp4
+```
+
+Each stage is run **from inside the lesson dir** so `import lesson` picks up that
+lesson's config:
+
+```
+cd <edit>/<lesson-id>
+python3 ../lesson-narration/split.py      # raw.md -> narration/*.txt, *.emphasis.json (rides **bold**), manifest.json
+python3 ../lesson-narration/generate.py   # Voicebox TTS (Jomerv2/Chatterbox); escalating chunks + per-line content QA
+python3 ../lesson-narration/fix_gaps.py   # splice silence into <150ms sentence-boundary gaps — BEFORE the final align
+python3 ../lesson-narration/align.py      # local-Whisper word timestamps -> alignment.json (one real start/end per line)
+python3 ../lesson-narration/build.py      # full QA gate -> Manim (missing scenes only) -> mux (30ms fades, apad) -> lossless concat
+```
+
+**Scene model** (`scenes.py`, `brand.py`): per section — Bebas Neue title card →
+parks as a UL header → Poppins body lines stack in (newest primary, up to ~4 prior
+dimmed to `OP_CONTEXT`), each revealed against `renderer.time` (never a running
+clock — it drifts) ~0.15s before its spoken word. Emphasis-flagged body lines get one
+natively-rasterized emoji (Manim silently drops emoji glyphs — see Hard Rules).
+**The palette is the argument:** `WARM_CORAL` = an "old" framing (vague/unrealistic
+goal, old identity label, wrong question); every reframe resolves to `SLATE_BLUE`;
+neutral example quotes are `ASH_GRAY`. What counts as "old" vs "new" is per-lesson —
+lead-in cue lists (`OLD_CUES`/`NEW_CUES`/`NEW_LINE_CUES`/`UNATTRIBUTED_QUOTE`) live in
+`lesson.py`, not the engine.
+
+**`lesson.py` carries:** `SLUGS`, `BOUNDS` (1-indexed section-start lines in `raw.md`
++ EOF+1 sentinel), `PROFILE`, the cue lists, `EMPHASIS_EMOJI_MAP`, and any
+`KNOWN_FALSE_POSITIVES` for the QA gate. Start from `lesson.template.py`.
+
+**Gotchas** (all silent failures — full list in `lesson-narration/README.md`):
+`fix_gaps` before the final `align`; QA is per-line not per-section (TTS garbles or
+substitutes single lines and still reports `completed`); `build.py` re-runs the whole
+QA gate so a hand-spliced wav can't sneak through; only missing
+`media/videos/scenes/1080p60/S0N.mp4` are re-rendered; rewrite numbered lists in
+`raw.md` as sentences (TTS reads "1. 2. 3." aloud). Self-eval per "For any
+TTS-generated narration" in step 7 of The process.
 
 ## Output spec
 
