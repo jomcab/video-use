@@ -382,7 +382,11 @@ QA gate so a hand-spliced wav can't sneak through; only missing
 (`"…Lesson 2."` → "lesson two", 0.83 match) should be added to `lesson.py`
 `KNOWN_FALSE_POSITIVES` — both `generate.py` and `build.py` honour it, and
 `generate.py`'s last-resort line pass keeps the best take rather than aborting the
-run.
+run. **Number-word compounds** (`"20-minute"`, `"six-month"`) are one script
+token but Whisper writes two (`"20 minute"`), costing ~0.17 off `match_frac` and
+failing the gate on every such line — the windowed adjudicator can't clear it
+either. `qa._toks` now splits `"20minute"→["20","minute"]` on *both* sides, so
+this whole class is handled without a per-line allowlist.
 
 **Single-word stutters** (`"…at the same time. time. Those…"`) are a TTS defect that
 **every content-fidelity signal misses** — the word is in the script once (match_frac
