@@ -408,6 +408,12 @@ spot. So `build.py`'s gate is **windowed two-tier**:
 3. **Loop guard:** `large-v3` loops on a short/quiet clip (`"LEARN LEARN LEARN…"`) — a
    clip with any word repeated > 5× or > 4 words/s is treated as *inconclusive* (clears
    the flag, doesn't ABORT). Never burn a re-render on a malfunctioning adjudicator.
+4. **Band-ratio recheck:** the aggregate word-count band runs on the `medium`
+   transcript and is *not* windowed — and `medium` can drop a whole phrase from its
+   transcript (§07's entire reworded template line vanished, ratio 0.91, audio
+   complete per `large-v3`). If the band is the *only* thing still failing, recompute
+   it on a full `large-v3` transcript (`…​.adjfull.json`) and use that — a real drop
+   still reads low there; `large-v3`'s own hallucinations only inflate.
 
 `align.py` still uses `small` for scene timing (its per-word gaps are fine). `rm
 transcripts/<slug>.{qa,win_*}.json` when you regenerate a section. Apply the same
