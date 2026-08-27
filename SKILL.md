@@ -377,8 +377,11 @@ input.
 substitutes single lines and still reports `completed`); `build.py` re-runs the whole
 QA gate so a hand-spliced wav can't sneak through; only missing
 `media/videos/scenes/1080p60/S0N.mp4` are re-rendered; rewrite numbered lists in
-`raw.md` as sentences (TTS reads "1. 2. 3." aloud). Self-eval per "For any
-TTS-generated narration" in step 7 of The process.
+`raw.md` as sentences (TTS reads "1. 2. 3." aloud); an ASR-flaky short line
+(`"…Lesson 2."` → "lesson two", 0.83 match) should be added to `lesson.py`
+`KNOWN_FALSE_POSITIVES` — both `generate.py` and `build.py` honour it, and
+`generate.py`'s last-resort line pass keeps the best take rather than aborting the
+run. Self-eval per "For any TTS-generated narration" in step 7 of The process.
 
 ## Output spec
 
