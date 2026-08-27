@@ -391,15 +391,23 @@ run.
 same-token, gap < 350 ms) is a hard-fail in `generate.py` and `build.py`. §01's
 `"time. time."` was real (an ~80 ms echo); regenerating the section cleared it.
 
-**But `small` (the default model) also HALLUCINATES that exact defect.** §06's
-`"understanding understanding"` fired the same check on the finished render — and the
-audio was clean, proven by re-transcribing the same wav with `medium` (twice: full
-file and a 10 s clip, both single "understanding"). `small`'s per-word *gaps* are fine
-for placing a reveal (align.py keeps using it), but it mis-hears words and invents
-doublings on longer files. So **`build.py`'s QA gate transcribes with `medium`**
-(`QA_MODEL`, ~15 s/section, cached at `transcripts/<slug>.qa.json`) — gating a 15-min
-render on `small` produces false ABORTs. Run the step-7 self-eval scan with `medium`
-too.
+**No single Whisper model is trustworthy enough to hard-gate on** — the two failure
+directions surfaced on one build:
+- `small` **hallucinates** a lone word-doubling on longer files. §06's
+  `"understanding understanding"` — audio was clean, proven on `medium` (full file +
+  10 s clip).
+- `medium` **elides** fast unstressed function words *in its transcript*. §01 "dropped"
+  `"they're"` and `"get"` — the audio has both, confirmed on `large-v3`.
+
+So `build.py`'s gate is **two-tier**: run every signal on a `medium` transcript
+(`QA_MODEL`, ~15 s/section, cached `transcripts/<slug>.qa.json`); any section that
+flags is re-transcribed with `large-v3` (`QA_ADJUDICATOR`, cached `…​.adj.json`) and
+re-checked, and **large-v3 is authoritative** — only a defect it still sees is a real
+ABORT. The slow model is paid for only on sections that already look wrong. `align.py`
+still uses `small` for scene timing (its per-word gaps are fine). `rm
+transcripts/<slug>.{qa,adj}.json` when you regenerate a section. When doing the step-7
+self-eval by hand, apply the same rule: re-check any `small`/`medium` content flag
+against `large-v3` on the narrow window before believing it.
 
 ## Output spec
 
