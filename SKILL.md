@@ -391,23 +391,27 @@ run.
 same-token, gap < 350 ms) is a hard-fail in `generate.py` and `build.py`. §01's
 `"time. time."` was real (an ~80 ms echo); regenerating the section cleared it.
 
-**No single Whisper model is trustworthy enough to hard-gate on** — the two failure
-directions surfaced on one build:
-- `small` **hallucinates** a lone word-doubling on longer files. §06's
-  `"understanding understanding"` — audio was clean, proven on `medium` (full file +
-  10 s clip).
-- `medium` **elides** fast unstressed function words *in its transcript*. §01 "dropped"
-  `"they're"` and `"get"` — the audio has both, confirmed on `large-v3`.
+**FULL-FILE Whisper transcription fabricates at EVERY model size** — each model a
+different way, worst around short punchy lines and fast function words. One M1 L1
+build hit all three:
+- `small` **hallucinated** a lone word-doubling (`"understanding understanding"`)
+- `medium` **elided** fast unstressed words from its transcript (`"they're"`, `"get"`)
+- `large-v3` on the full file **also hallucinated** a doubling (`"Try. Try."`)
 
-So `build.py`'s gate is **two-tier**: run every signal on a `medium` transcript
-(`QA_MODEL`, ~15 s/section, cached `transcripts/<slug>.qa.json`); any section that
-flags is re-transcribed with `large-v3` (`QA_ADJUDICATOR`, cached `…​.adj.json`) and
-re-checked, and **large-v3 is authoritative** — only a defect it still sees is a real
-ABORT. The slow model is paid for only on sections that already look wrong. `align.py`
-still uses `small` for scene timing (its per-word gaps are fine). `rm
-transcripts/<slug>.{qa,adj}.json` when you regenerate a section. When doing the step-7
-self-eval by hand, apply the same rule: re-check any `small`/`medium` content flag
-against `large-v3` on the narrow window before believing it.
+Every one was resolved by transcribing a **narrow 3–4 s window** around the suspect
+spot. So `build.py`'s gate is **windowed two-tier**:
+1. Run every signal on a `medium` full transcript (`QA_MODEL`, cached
+   `transcripts/<slug>.qa.json`).
+2. For each flagged line/stutter, clip its ±`QA_WIN_PAD` (1.8 s) window and
+   re-transcribe *just that* with `large-v3` (cached `…​.win_<t0>_<t1>.json`); keep the
+   flag only if the window still shows it.
+3. **Loop guard:** `large-v3` loops on a short/quiet clip (`"LEARN LEARN LEARN…"`) — a
+   clip with any word repeated > 5× or > 4 words/s is treated as *inconclusive* (clears
+   the flag, doesn't ABORT). Never burn a re-render on a malfunctioning adjudicator.
+
+`align.py` still uses `small` for scene timing (its per-word gaps are fine). `rm
+transcripts/<slug>.{qa,win_*}.json` when you regenerate a section. Apply the same
+window discipline to the step-7 self-eval by hand.
 
 ## Output spec
 
