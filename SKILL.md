@@ -385,8 +385,10 @@ QA gate so a hand-spliced wav can't sneak through; only missing
 run. **Number-word compounds** (`"20-minute"`, `"six-month"`) are one script
 token but Whisper writes two (`"20 minute"`), costing ~0.17 off `match_frac` and
 failing the gate on every such line — the windowed adjudicator can't clear it
-either. `qa._toks` now splits `"20minute"→["20","minute"]` on *both* sides, so
-this whole class is handled without a per-line allowlist.
+either. `qa._toks` splits `"20minute"→["20","minute"]` AND collapses any run of
+number-ish tokens (digits or number-words) to one `#num` sentinel on both
+sides — so `"Level 1"`≡`"level one"` and `"Seven thousand"`≡`"7,000"` too. No
+per-line allowlist needed for any number-representation mismatch.
 
 **Single-word stutters** (`"…at the same time. time. Those…"`) are a TTS defect that
 **every content-fidelity signal misses** — the word is in the script once (match_frac
