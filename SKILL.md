@@ -357,18 +357,20 @@ lines transcribes as zero-match), and it scales with how much text is in one
 
 | words in one call | behaviour |
 |---|---|
-| **≤ ~168** | passes first try; occasional single reroll |
-| ~170–210 | usually needs 1–3 rerolls |
-| ~230–280 | **almost always exhausts all 4 retries**, *then* falls back to chunks anyway — 4 wasted 60–90s generations. 245 w failed 4/4 on two separate runs; 277 w scraped through on attempt 3 |
+| **≤ ~60** | passes first try. Every chunk that verified first-try in the M1 L2 run was ≤ 66 w |
+| ~90–120 | rerolls, sometimes several — m1l1 kept dropping/duplicating lines at a **121 w** chunk |
+| ~170–210 | 1–3 rerolls on a whole-section attempt |
+| ~230–280 | **almost always exhausts all 4 retries**, then falls back to chunks anyway. 245 w failed 4/4 on two separate runs; 277 w scraped through on attempt 3 |
 | < ~10 (a line alone) | separate instability — hard-crash or a hallucinated prepended word |
 
-Sweet spot is **~40–120 words per call**; every chunk that verified first-try was
-≤ 66 w. List-heavy sections (many short quoted lines) drop worse than flowing prose at
-the same word count. So: **author `raw.md` sections at ≲ 150 words** (≈ 45–55 s of
-narration, one comfortable scene), and `generate.py` enforces it —
-`WHOLE_MAX_WORDS = 168` skips the doomed whole-section attempt above the cliff and
-goes straight to `CHUNK_MAX_WORDS = 110` / 6-line chunks. Don't reach for a hosted
-TTS to dodge this; shorten the input.
+List-heavy sections (many short quoted lines) drop worse than flowing prose at the
+same word count. **Keep every call small.** `generate.py` enforces it:
+`WHOLE_MAX_WORDS = 90` skips the whole-section attempt above that; the chunker caps at
+`CHUNK_MAX_WORDS = 55` **and** `CHUNK_MAX_LINES = 4` (a first cut at 168 / 110 wasn't
+enough — halved after m1l1), and folds a trailing < 10 w chunk back into its
+neighbour. Also **author `raw.md` sections at ≲ 120 words** so more of them still take
+the (faster) whole path. Don't reach for a hosted TTS to dodge this; shorten the
+input.
 
 **Gotchas** (all silent failures — full list in `lesson-narration/README.md`):
 `fix_gaps` before the final `align`; QA is per-line not per-section (TTS garbles or
